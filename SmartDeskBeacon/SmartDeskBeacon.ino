@@ -2,6 +2,7 @@
 #include <WebServer.h>
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
+#include <Preferences.h>
 #include <Wire.h>
 #include <esp_timer.h>
 #include <string.h>
@@ -31,19 +32,23 @@ const bool PASSIVE_BUZZER = true;     // Tone mode: steady DC produced only a fa
 const char *AP_NAME = "SmartDesk-Focus";
 const char *AP_PASSWORD = "focus1234";
 
-// Optional Wi-Fi Station credentials for Supabase cloud sync.
-// Fill in your 2.4 GHz Wi-Fi SSID & password before flashing to sync live with Vercel.
-const char *WIFI_SSID = "";
-const char *WIFI_PASSWORD = "";
+// Optional default 2.4 GHz Wi-Fi credentials (can also be set at runtime via http://192.168.4.1 or USB Serial)
+const char *DEFAULT_WIFI_SSID = "";
+const char *DEFAULT_WIFI_PASSWORD = "";
 
 // Supabase cloud configuration (DesktopCompanion project)
 const char *DEVICE_ID = "smartdesk-01";
 const char *SUPABASE_URL = "https://tynphyctvfcguncraczo.supabase.co";
 const char *SUPABASE_PUBLISHABLE_KEY = "sb_publishable_qdaeIYLgE9FSbqyg27wuwQ_g1o51_dO";
-const uint32_t HEARTBEAT_INTERVAL_MS = 60000;
-const uint32_t REMOTE_POLL_INTERVAL_MS = 8000;
+const uint32_t HEARTBEAT_INTERVAL_MS = 30000;
+const uint32_t REMOTE_POLL_INTERVAL_MS = 6000;
+const uint32_t WIFI_RETRY_INTERVAL_MS = 20000;
+const uint32_t SERIAL_SYNC_INTERVAL_MS = 5000;
 
 WebServer server(80);
+Preferences prefs;
+String staSsid, staPass;
+
 enum Mode { IDLE, FOCUS, BREAK };
 Mode mode = IDLE;
 struct Session { Mode mode; uint32_t start; uint32_t end; };
@@ -57,10 +62,13 @@ uint32_t breakTargetSeconds = 300;  // 5 min Break default
 
 bool rawTouch = false, stableTouch = false, armed = false;
 bool beeping = false, chimePending = false, oledReady = false, lastSyncOk = false;
+bool wasStaConnected = false;
 uint32_t rawChangedAt = 0, beepStartedAt = 0, chimeAt = 0;
-uint32_t lastHeartbeatAt = 0, lastRemotePollAt = 0, lastOledDrawAt = 0, lastTapAt = 0;
+uint32_t lastHeartbeatAt = 0, lastRemotePollAt = 0, lastOledDrawAt = 0;
+uint32_t lastTapAt = 0, lastWifiRetryAt = 0, lastSerialSyncAt = 0;
 uint32_t lastDrawnSecond = 0xFFFFFFFF;
 Mode lastDrawnMode = IDLE;
+String serialLineBuf;
 
 volatile bool touchIsrTriggered = false;
 void IRAM_ATTR onTouchISR() {
@@ -105,6 +113,30 @@ void updateLights() {
   led(GREEN_PIN, mode == FOCUS);
 }
 
+void emitSerialSync(const char *completedMode = nullptr, int32_t completedDuration = -1,
+                    uint32_t completedStart = 0, uint32_t completedEnd = 0) {
+  const uint32_t now = uptimeSeconds();
+  const uint32_t elapsed = mode == IDLE ? 0 : now - startedAt;
+  Serial.printf(
+      "@SYNC:{\"mode\":\"%s\",\"uptime\":%lu,\"elapsed\":%lu,\"pomodoroRemaining\":%lu,"
+      "\"focusCount\":%lu,\"focusSeconds\":%lu,\"breakSeconds\":%lu,"
+      "\"focusTarget\":%lu,\"breakTarget\":%lu,\"wifi\":%s,\"cloud\":%s}\n",
+      modeName(mode), (unsigned long)now, (unsigned long)elapsed,
+      (unsigned long)pomodoroRemainingSeconds(), (unsigned long)focusCount,
+      (unsigned long)focusSeconds, (unsigned long)breakSeconds,
+      (unsigned long)focusTargetSeconds, (unsigned long)breakTargetSeconds,
+      WiFi.status() == WL_CONNECTED ? "true" : "false",
+      lastSyncOk ? "true" : "false");
+
+  if (completedMode != nullptr && completedDuration >= 0) {
+    Serial.printf(
+        "@SESSION:{\"mode\":\"%s\",\"duration\":%ld,\"start\":%lu,\"end\":%lu}\n",
+        completedMode, (long)completedDuration,
+        (unsigned long)completedStart, (unsigned long)completedEnd);
+  }
+  lastSerialSyncAt = millis();
+}
+
 void renderOled(bool force = false) {
 #if ENABLE_OLED
   if (!oledReady) return;
@@ -121,7 +153,6 @@ void renderOled(bool force = false) {
   display.clearDisplay();
   display.setTextColor(SSD1306_WHITE);
 
-  // Header row: Mode on left, session counter + link tag on right
   display.setTextSize(1);
   display.setCursor(0, 0);
   display.print(mode == FOCUS ? "FOCUS" : mode == BREAK ? "BREAK" : "IDLE");
@@ -134,7 +165,6 @@ void renderOled(bool force = false) {
   display.print(rightTag);
   display.drawFastHLine(0, 10, 128, SSD1306_WHITE);
 
-  // Center large Pomodoro MM:SS timer
   char clockBuf[12];
   uint32_t mins = rem / 60;
   uint32_t secs = rem % 60;
@@ -145,7 +175,6 @@ void renderOled(bool force = false) {
   display.setCursor(clockX, 16);
   display.print(clockBuf);
 
-  // Progress bar (y=44..50)
   display.drawRect(4, 44, 120, 6, SSD1306_WHITE);
   if (mode != IDLE && activeTargetSeconds() > 0) {
     uint32_t elapsed = uptimeSeconds() - startedAt;
@@ -154,7 +183,6 @@ void renderOled(bool force = false) {
     if (fillW > 0) display.fillRect(6, 46, fillW, 2, SSD1306_WHITE);
   }
 
-  // Footer status line
   display.setTextSize(1);
   display.setCursor(0, 55);
   if (mode == IDLE) {
@@ -207,6 +235,40 @@ void applyConfigFromJson(const String &json) {
   if (bSec >= 30 && bSec <= 3600) breakTargetSeconds = (uint32_t)bSec;
 }
 
+void connectStaWifi(bool waitBriefly) {
+  if (staSsid.length() == 0) return;
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(staSsid.c_str(), staPass.c_str());
+  lastWifiRetryAt = millis();
+
+  if (waitBriefly) {
+    Serial.printf("Connecting to Wi-Fi STA: %s", staSsid.c_str());
+    uint32_t waitStart = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - waitStart < 8000) {
+      delay(250);
+      Serial.print(".");
+    }
+    Serial.println();
+    if (WiFi.status() == WL_CONNECTED) {
+      Serial.print("STA Connected. IP: ");
+      Serial.println(WiFi.localIP());
+    } else {
+      Serial.println("STA Wi-Fi pending; will keep retrying in background.");
+    }
+  }
+}
+
+void saveWifiCreds(const String &ssid, const String &pass) {
+  staSsid = ssid;
+  staPass = pass;
+  prefs.begin("smartdesk", false);
+  prefs.putString("ssid", staSsid);
+  prefs.putString("pass", staPass);
+  prefs.end();
+  connectStaWifi(true);
+}
+
 void syncToSupabase(const char *completedMode, int32_t completedDuration,
                     uint32_t completedStart, uint32_t completedEnd, bool clearPending) {
   if (WiFi.status() != WL_CONNECTED || strlen(SUPABASE_URL) == 0 ||
@@ -215,20 +277,20 @@ void syncToSupabase(const char *completedMode, int32_t completedDuration,
   }
 
   WiFiClientSecure client;
-  // TLS without pinned CA keeps firmware self-contained on ESP32 core 2.0.17.
   client.setInsecure();
+  client.setTimeout(5000);
 
   HTTPClient http;
+  http.setReuse(false);
   String endpoint = String(SUPABASE_URL) + "/rest/v1/rpc/sync_device_state";
   if (!http.begin(client, endpoint)) {
     lastSyncOk = false;
     return;
   }
 
-  http.setTimeout(4000);
+  http.setTimeout(5000);
   http.addHeader("Content-Type", "application/json");
   http.addHeader("apikey", SUPABASE_PUBLISHABLE_KEY);
-  http.addHeader("Authorization", String("Bearer ") + SUPABASE_PUBLISHABLE_KEY);
 
   String payload = "{";
   payload += "\"p_device_id\":\"" + String(DEVICE_ID) + "\",";
@@ -296,6 +358,7 @@ void setMode(Mode nextMode, bool autoCompleted, bool syncCloud, const char *sour
   }
 
   renderOled(true);
+  emitSerialSync(completedMode, completedDuration, completedStart, completedEnd);
   Serial.printf("Status (%s): %s | uptime: %lu s | focus sessions: %lu\n",
                 sourceLabel, modeName(mode), (unsigned long)now, (unsigned long)focusCount);
 
@@ -317,14 +380,15 @@ void pollSupabaseCommands() {
 
   WiFiClientSecure client;
   client.setInsecure();
+  client.setTimeout(4000);
   HTTPClient http;
+  http.setReuse(false);
   String url = String(SUPABASE_URL) + "/rest/v1/devices?id=eq." + String(DEVICE_ID) +
                "&select=pending_mode,focus_target_seconds,break_target_seconds";
   if (!http.begin(client, url)) return;
 
-  http.setTimeout(3000);
+  http.setTimeout(4000);
   http.addHeader("apikey", SUPABASE_PUBLISHABLE_KEY);
-  http.addHeader("Authorization", String("Bearer ") + SUPABASE_PUBLISHABLE_KEY);
 
   int code = http.GET();
   if (code == 200) {
@@ -351,6 +415,48 @@ void pollSupabaseCommands() {
   http.end();
 }
 
+void handleSerialInput() {
+  while (Serial.available()) {
+    char c = (char)Serial.read();
+    if (c == '\r') continue;
+    if (c != '\n') {
+      if (serialLineBuf.length() < 160) serialLineBuf += c;
+      continue;
+    }
+    String cmd = serialLineBuf;
+    serialLineBuf = "";
+    cmd.trim();
+    if (cmd.startsWith("@MODE:")) {
+      String target = cmd.substring(6);
+      target.trim();
+      if (target == "Focus") setMode(FOCUS, false, true, "usb-serial");
+      else if (target == "Break") setMode(BREAK, false, true, "usb-serial");
+      else if (target == "Idle") setMode(IDLE, false, true, "usb-serial");
+    } else if (cmd.startsWith("@CONFIG:")) {
+      String args = cmd.substring(8);
+      int comma = args.indexOf(',');
+      if (comma > 0) {
+        long fSec = args.substring(0, comma).toInt();
+        long bSec = args.substring(comma + 1).toInt();
+        if (fSec >= 60 && fSec <= 7200) focusTargetSeconds = (uint32_t)fSec;
+        if (bSec >= 30 && bSec <= 3600) breakTargetSeconds = (uint32_t)bSec;
+        renderOled(true);
+        emitSerialSync();
+      }
+    } else if (cmd.startsWith("@WIFI:")) {
+      String creds = cmd.substring(6);
+      int sep = creds.indexOf('|');
+      if (sep > 0) {
+        saveWifiCreds(creds.substring(0, sep), creds.substring(sep + 1));
+        syncToSupabase(nullptr, -1, 0, 0, false);
+        emitSerialSync();
+      }
+    } else if (cmd == "@PING") {
+      emitSerialSync();
+    }
+  }
+}
+
 void pollTouch() {
   const uint32_t now = millis();
   if (now < 1500) {
@@ -358,7 +464,6 @@ void pollTouch() {
     return;
   }
 
-  // Catch fast taps that arrived during an HTTPS request via hardware interrupt.
   if (touchIsrTriggered && armed && uint32_t(now - lastTapAt) >= 250) {
     touchIsrTriggered = false;
     armed = false;
@@ -405,7 +510,9 @@ void sendStatus() {
   json += ",\"focusSeconds\":"; json += focusSeconds;
   json += ",\"breakSeconds\":"; json += breakSeconds;
   json += ",\"wifiConnected\":"; json += (WiFi.status() == WL_CONNECTED ? "true" : "false");
-  json += ",\"supabaseSynced\":"; json += (lastSyncOk ? "true" : "false");
+  json += ",\"wifiSsid\":\""; json += jsonEscape(staSsid);
+  json += "\",\"localIp\":\""; json += (WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : "192.168.4.1");
+  json += "\",\"supabaseSynced\":"; json += (lastSyncOk ? "true" : "false");
   json += ",\"history\":[";
   for (uint8_t i = 0; i < historyCount; i++) {
     const Session &s = history[(historyNext + MAX_HISTORY - 1 - i) % MAX_HISTORY];
@@ -428,6 +535,22 @@ void handleModeChange() {
   else if (target == "Focus") setMode(FOCUS, false, true, "local-web");
   else if (target == "Break") setMode(BREAK, false, true, "local-web");
   else advanceMode(false);
+  sendStatus();
+}
+
+void handleWifiSave() {
+  String ssid = server.hasArg("ssid") ? server.arg("ssid") : "";
+  String pass = server.hasArg("pass") ? server.arg("pass") : "";
+  ssid.trim();
+  if (ssid.length() == 0) {
+    sendCorsHeaders();
+    server.send(400, "application/json", "{\"error\":\"SSID required\"}");
+    return;
+  }
+  saveWifiCreds(ssid, pass);
+  if (WiFi.status() == WL_CONNECTED) {
+    syncToSupabase(nullptr, -1, 0, 0, false);
+  }
   sendStatus();
 }
 
@@ -464,8 +587,17 @@ void setup() {
   }
 #endif
 
-  const bool hasStaCreds = strlen(WIFI_SSID) > 0;
-  WiFi.mode(hasStaCreds ? WIFI_AP_STA : WIFI_AP);
+  prefs.begin("smartdesk", true);
+  staSsid = prefs.getString("ssid", DEFAULT_WIFI_SSID);
+  staPass = prefs.getString("pass", DEFAULT_WIFI_PASSWORD);
+  prefs.end();
+
+  if (staSsid.length() == 0 && strlen(DEFAULT_WIFI_SSID) > 0) {
+    staSsid = DEFAULT_WIFI_SSID;
+    staPass = DEFAULT_WIFI_PASSWORD;
+  }
+
+  WiFi.mode(staSsid.length() > 0 ? WIFI_AP_STA : WIFI_AP);
   WiFi.softAPConfig(IPAddress(192,168,4,1), IPAddress(192,168,4,1), IPAddress(255,255,255,0));
   if (!WiFi.softAP(AP_NAME, AP_PASSWORD)) {
     Serial.println("Wi-Fi hotspot failed. Press EN to restart.");
@@ -474,31 +606,26 @@ void setup() {
     Serial.print("Local Dashboard: http://"); Serial.println(WiFi.softAPIP());
   }
 
-  if (hasStaCreds) {
-    Serial.printf("Connecting to Wi-Fi STA: %s", WIFI_SSID);
-    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-    uint32_t waitStart = millis();
-    while (WiFi.status() != WL_CONNECTED && millis() - waitStart < 8000) {
-      delay(250);
-      Serial.print(".");
-    }
-    Serial.println();
+  if (staSsid.length() > 0) {
+    connectStaWifi(true);
     if (WiFi.status() == WL_CONNECTED) {
-      Serial.print("STA Connected. IP: ");
-      Serial.println(WiFi.localIP());
+      wasStaConnected = true;
       syncToSupabase(nullptr, -1, 0, 0, false);
-    } else {
-      Serial.println("STA Wi-Fi timeout; continuing in local AP mode.");
     }
+  } else {
+    Serial.println("No STA Wi-Fi saved. Configure at http://192.168.4.1 or connect USB in Vercel dashboard.");
   }
 
   renderOled(true);
+  emitSerialSync();
 
   server.on("/", HTTP_GET, []() { server.send_P(200, "text/html", DASHBOARD); });
   server.on("/api/status", HTTP_GET, sendStatus);
   server.on("/api/status", HTTP_OPTIONS, []() { sendCorsHeaders(); server.send(204); });
   server.on("/api/mode", HTTP_POST, handleModeChange);
   server.on("/api/mode", HTTP_OPTIONS, []() { sendCorsHeaders(); server.send(204); });
+  server.on("/api/wifi", HTTP_POST, handleWifiSave);
+  server.on("/api/wifi", HTTP_OPTIONS, []() { sendCorsHeaders(); server.send(204); });
   server.on("/sessions.csv", HTTP_GET, sendCsv);
   server.onNotFound([]() { server.send(404, "text/plain", "Not found"); });
   server.begin();
@@ -506,6 +633,7 @@ void setup() {
 }
 
 void loop() {
+  handleSerialInput();
   pollTouch();
 
   if (chimePending && int32_t(millis() - chimeAt) >= 0) {
@@ -522,13 +650,27 @@ void loop() {
 
   renderOled();
 
+  const uint32_t nowMs = millis();
+  if (uint32_t(nowMs - lastSerialSyncAt) >= SERIAL_SYNC_INTERVAL_MS) {
+    emitSerialSync();
+  }
+
   if (WiFi.status() == WL_CONNECTED) {
-    const uint32_t nowMs = millis();
-    if (uint32_t(nowMs - lastHeartbeatAt) >= HEARTBEAT_INTERVAL_MS) {
+    if (!wasStaConnected) {
+      wasStaConnected = true;
+      Serial.print("STA Connected. IP: ");
+      Serial.println(WiFi.localIP());
+      syncToSupabase(nullptr, -1, 0, 0, false);
+    } else if (uint32_t(nowMs - lastHeartbeatAt) >= HEARTBEAT_INTERVAL_MS) {
       syncToSupabase(nullptr, -1, 0, 0, false);
     } else if (uint32_t(nowMs - lastRemotePollAt) >= REMOTE_POLL_INTERVAL_MS) {
       lastRemotePollAt = nowMs;
       pollSupabaseCommands();
+    }
+  } else {
+    wasStaConnected = false;
+    if (staSsid.length() > 0 && uint32_t(nowMs - lastWifiRetryAt) >= WIFI_RETRY_INTERVAL_MS) {
+      connectStaWifi(false);
     }
   }
 

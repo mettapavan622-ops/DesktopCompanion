@@ -10,6 +10,7 @@ import {
   RefreshCw,
   Sparkles,
   Trash2,
+  Usb,
   Wifi,
 } from 'lucide-react';
 import { DEVICE_ID, supabase } from './lib/supabase.js';
@@ -78,7 +79,15 @@ export default function App() {
   const [breakMinDraft, setBreakMinDraft] = useState(5);
   const [localUrl, setLocalUrl] = useState('http://192.168.4.1');
   const [localLive, setLocalLive] = useState(null);
+  const [usbConnected, setUsbConnected] = useState(false);
+  const [usbStatus, setUsbStatus] = useState('');
+
   const autoAdvancedAtRef = useRef('');
+  const serialPortRef = useRef(null);
+  const serialWriterRef = useRef(null);
+  const serialReaderRef = useRef(null);
+  const pendingSerialSessionRef = useRef(null);
+  const lastUsbSyncWriteRef = useRef(0);
 
   const loadInitialData = useCallback(async () => {
     setErrorMsg('');
@@ -109,6 +118,154 @@ export default function App() {
 
     setLoading(false);
   }, []);
+
+  const writeSerialCommand = useCallback(async (line) => {
+    if (!serialWriterRef.current) return false;
+    try {
+      const encoded = new TextEncoder().encode(`${line}\n`);
+      await serialWriterRef.current.write(encoded);
+      return true;
+    } catch {
+      return false;
+    }
+  }, []);
+
+  const handleSerialLine = useCallback(
+    async (line) => {
+      if (line.startsWith('@SESSION:')) {
+        try {
+          pendingSerialSessionRef.current = JSON.parse(line.slice(9));
+        } catch {
+          // Ignore malformed serial frame
+        }
+        return;
+      }
+      if (!line.startsWith('@SYNC:')) return;
+
+      let payload;
+      try {
+        payload = JSON.parse(line.slice(6));
+      } catch {
+        return;
+      }
+
+      const completed = pendingSerialSessionRef.current;
+      const modeChanged = payload.mode && payload.mode !== device.mode;
+      const now = Date.now();
+      if (!completed && !modeChanged && now - lastUsbSyncWriteRef.current < 10000) {
+        return;
+      }
+
+      lastUsbSyncWriteRef.current = now;
+      pendingSerialSessionRef.current = null;
+
+      const { data, error } = await supabase.rpc('sync_device_state', {
+        p_device_id: DEVICE_ID,
+        p_mode: payload.mode || 'Idle',
+        p_uptime_seconds: Number(payload.uptime || 0),
+        p_focus_count: Number(payload.focusCount || 0),
+        p_focus_seconds: Number(payload.focusSeconds || 0),
+        p_break_seconds: Number(payload.breakSeconds || 0),
+        p_wifi_ssid: payload.wifi ? 'Wi-Fi + USB' : 'USB Serial Bridge',
+        p_local_ip: 'USB-COM',
+        p_completed_mode: completed?.mode || null,
+        p_completed_duration:
+          typeof completed?.duration === 'number' ? completed.duration : null,
+        p_completed_uptime_start:
+          typeof completed?.start === 'number' ? completed.start : null,
+        p_completed_uptime_end:
+          typeof completed?.end === 'number' ? completed.end : null,
+        p_source: 'usb-bridge',
+        p_clear_pending: true,
+      });
+
+      if (!error && data) {
+        setDevice(data);
+        if (completed) loadInitialData();
+      }
+    },
+    [device.mode, loadInitialData]
+  );
+
+  const handleSerialLineRef = useRef(handleSerialLine);
+  useEffect(() => {
+    handleSerialLineRef.current = handleSerialLine;
+  }, [handleSerialLine]);
+
+  const disconnectUsbSerial = useCallback(async () => {
+    try {
+      if (serialReaderRef.current) {
+        await serialReaderRef.current.cancel();
+        serialReaderRef.current.releaseLock();
+        serialReaderRef.current = null;
+      }
+      if (serialWriterRef.current) {
+        serialWriterRef.current.releaseLock();
+        serialWriterRef.current = null;
+      }
+      if (serialPortRef.current) {
+        await serialPortRef.current.close();
+        serialPortRef.current = null;
+      }
+    } catch {
+      // Ignore close errors
+    }
+    setUsbConnected(false);
+    setUsbStatus('USB Serial disconnected.');
+  }, []);
+
+  const connectUsbSerial = useCallback(async () => {
+    if (!('serial' in navigator)) {
+      setUsbStatus('Web Serial requires Chrome or Edge on desktop.');
+      return;
+    }
+    setErrorMsg('');
+    try {
+      const port = await navigator.serial.requestPort();
+      await port.open({ baudRate: 115200 });
+      serialPortRef.current = port;
+      serialWriterRef.current = port.writable.getWriter();
+      setUsbConnected(true);
+      setUsbStatus('USB connected at 115200 baud. Syncing live…');
+
+      await writeSerialCommand('@PING');
+
+      const decoder = new TextDecoder();
+      let buffer = '';
+      const reader = port.readable.getReader();
+      serialReaderRef.current = reader;
+
+      (async () => {
+        try {
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split('\n');
+            buffer = lines.pop() || '';
+            for (const raw of lines) {
+              const trimmed = raw.trim();
+              if (trimmed) {
+                await handleSerialLineRef.current(trimmed);
+              }
+            }
+          }
+        } catch {
+          // Port disconnected or closed
+        } finally {
+          setUsbConnected(false);
+        }
+      })();
+    } catch (err) {
+      const msg = err?.message || 'Could not open COM port.';
+      setUsbStatus(
+        msg.toLowerCase().includes('open') || msg.toLowerCase().includes('denied')
+          ? 'Port busy — close Arduino IDE Serial Monitor and try again.'
+          : msg
+      );
+      setUsbConnected(false);
+    }
+  }, [writeSerialCommand]);
 
   useEffect(() => {
     loadInitialData();
@@ -178,8 +335,9 @@ export default function App() {
     return () => {
       clearInterval(timer);
       supabase.removeChannel(channel);
+      disconnectUsbSerial();
     };
-  }, [loadInitialData]);
+  }, [loadInitialData, disconnectUsbSerial]);
 
   const elapsedSeconds = useMemo(() => {
     if (device.mode === 'Idle' || !device.mode_started_at) return 0;
@@ -218,10 +376,12 @@ export default function App() {
       setBusy(true);
       setErrorMsg('');
 
+      const sentOverUsb = await writeSerialCommand(`@MODE:${targetMode}`);
+
       const completedMode =
         device.mode === 'Focus' || device.mode === 'Break' ? device.mode : null;
       const completedDuration = completedMode
-        ? Math.min(elapsedSeconds, activeTargetSeconds > 0 ? elapsedSeconds : 86400)
+        ? Math.min(elapsedSeconds, 86400)
         : null;
 
       const nextFocusCount =
@@ -241,8 +401,8 @@ export default function App() {
         p_completed_mode: completedMode,
         p_completed_duration: completedDuration,
         p_source: source,
-        p_pending_mode: targetMode,
-        p_clear_pending: false,
+        p_pending_mode: sentOverUsb ? null : targetMode,
+        p_clear_pending: sentOverUsb,
       });
 
       if (error) {
@@ -253,10 +413,9 @@ export default function App() {
       }
       setBusy(false);
     },
-    [busy, device, elapsedSeconds, activeTargetSeconds, loadInitialData]
+    [busy, device, elapsedSeconds, loadInitialData, writeSerialCommand]
   );
 
-  // Auto-complete Pomodoro if running standalone without an active ESP32 pushing the transition.
   useEffect(() => {
     if (loading || busy || device.mode === 'Idle') return;
     if (elapsedSeconds < activeTargetSeconds + 2) return;
@@ -271,6 +430,8 @@ export default function App() {
     const breakSec = Math.min(60, Math.max(1, Number(breakMinDraft) || 5)) * 60;
     setFocusMinDraft(Math.round(focusSec / 60));
     setBreakMinDraft(Math.round(breakSec / 60));
+
+    await writeSerialCommand(`@CONFIG:${focusSec},${breakSec}`);
 
     const { data, error } = await supabase
       .from('devices')
@@ -338,6 +499,8 @@ export default function App() {
     setBusy(true);
     setErrorMsg('');
 
+    await writeSerialCommand('@MODE:Idle');
+
     const delRes = await supabase.from('sessions').delete().eq('device_id', DEVICE_ID);
     if (delRes.error) {
       setErrorMsg(`Failed to clear sessions: ${delRes.error.message}`);
@@ -399,7 +562,7 @@ export default function App() {
       setLocalLive({
         error:
           err?.message ||
-          'Unreachable (HTTPS dashboards cannot directly poll http://192.168.4.1 — use ESP32 Wi-Fi sync to Supabase).',
+          'Unreachable (HTTPS dashboards cannot directly poll http://192.168.4.1 — configure Wi-Fi on 192.168.4.1 or click Connect USB Beacon).',
       });
     }
   };
@@ -423,6 +586,8 @@ export default function App() {
 
   const meta = MODE_META[device.mode] || MODE_META.Idle;
   const isRealtimeReady = realtimeStatus === 'SUBSCRIBED';
+  const lastSeenMs = device.last_seen_at ? new Date(device.last_seen_at).getTime() : 0;
+  const isBeaconOnline = usbConnected || (lastSeenMs > 0 && nowMs - lastSeenMs <= 90000);
   const focusRatio =
     liveFocusSeconds + liveBreakSeconds > 0
       ? Math.round((liveFocusSeconds / (liveFocusSeconds + liveBreakSeconds)) * 100)
@@ -446,9 +611,13 @@ export default function App() {
             <span className="pill-dot" />
             {isRealtimeReady ? 'Supabase Realtime · Live' : `Supabase · ${realtimeStatus}`}
           </span>
-          <span className="pill">
+          <span className={`pill ${isBeaconOnline ? 'live' : 'warn'}`}>
             <Wifi size={14} />
-            Beacon: {formatRelativeTime(device.last_seen_at, nowMs)}
+            {usbConnected
+              ? 'ESP32 · USB Live'
+              : device.last_seen_at
+                ? `ESP32 · ${formatRelativeTime(device.last_seen_at, nowMs)}`
+                : 'ESP32 · Not synced yet'}
           </span>
           <button
             type="button"
@@ -475,9 +644,9 @@ export default function App() {
             <span className="pill" style={{ padding: '4px 10px', fontSize: 12 }}>
               {meta.led}
             </span>
-            {device.pending_mode && (
+            {device.pending_mode && !usbConnected && (
               <span className="pill warn" style={{ padding: '4px 10px', fontSize: 12 }}>
-                Syncing → {device.pending_mode}
+                Queued for ESP32 → {device.pending_mode}
               </span>
             )}
           </div>
@@ -683,7 +852,7 @@ export default function App() {
             <div className="oled-top">
               <span>{device.mode.toUpperCase()}</span>
               <span>
-                #{device.focus_count ?? 0} · {device.wifi_ssid ? 'SYNC' : 'AP'}
+                #{device.focus_count ?? 0} · {isBeaconOnline ? 'SYNC' : 'AP'}
               </span>
             </div>
             <div className="oled-clock">{formatMmSs(pomodoroRemaining)}</div>
@@ -692,7 +861,9 @@ export default function App() {
             </div>
             <div className="oled-foot">
               <span>{device.local_ip || '192.168.4.1'}</span>
-              <span>{device.mode === 'Idle' ? 'TAP TO START' : `ELAPSED ${formatMmSs(elapsedSeconds)}`}</span>
+              <span>
+                {device.mode === 'Idle' ? 'TAP TO START' : `ELAPSED ${formatMmSs(elapsedSeconds)}`}
+              </span>
             </div>
           </div>
 
@@ -702,8 +873,10 @@ export default function App() {
               <div className="telemetry-v">{formatDuration(device.uptime_seconds)}</div>
             </div>
             <div className="telemetry-item">
-              <div className="telemetry-k">Last Heartbeat</div>
-              <div className="telemetry-v">{formatRelativeTime(device.last_seen_at, nowMs)}</div>
+              <div className="telemetry-k">Last Hardware Sync</div>
+              <div className="telemetry-v">
+                {device.last_seen_at ? formatRelativeTime(device.last_seen_at, nowMs) : 'Waiting…'}
+              </div>
             </div>
             <div className="telemetry-item">
               <div className="telemetry-k">Wi-Fi Network</div>
@@ -716,6 +889,17 @@ export default function App() {
           </div>
 
           <div className="local-bridge-bar">
+            {usbConnected ? (
+              <button type="button" className="btn btn-danger" onClick={disconnectUsbSerial}>
+                <Usb size={15} />
+                Disconnect USB
+              </button>
+            ) : (
+              <button type="button" className="btn btn-primary" onClick={connectUsbSerial}>
+                <Usb size={15} />
+                Connect USB ESP32
+              </button>
+            )}
             <input
               type="text"
               value={localUrl}
@@ -725,11 +909,22 @@ export default function App() {
               aria-label="Local ESP32 URL"
             />
             <button type="button" className="btn btn-ghost" onClick={probeLocalEsp32}>
-              Test Local ESP32
+              Probe IP
             </button>
           </div>
+          {usbStatus && (
+            <p className="card-sub" style={{ marginTop: 8 }}>
+              {usbStatus}
+            </p>
+          )}
+          {!isBeaconOnline && (
+            <p className="card-sub" style={{ marginTop: 8 }}>
+              To sync the ESP32: either save your 2.4 GHz Wi-Fi on <code>http://192.168.4.1</code>,
+              or click <strong>Connect USB ESP32</strong> above (with Arduino Serial Monitor closed).
+            </p>
+          )}
           {localLive && (
-            <p className="card-sub" style={{ marginTop: 10 }}>
+            <p className="card-sub" style={{ marginTop: 8 }}>
               {localLive.error
                 ? localLive.error
                 : `Local ESP32 alive: ${localLive.mode} · Pomodoro ${formatMmSs(localLive.pomodoroRemaining ?? 0)}`}

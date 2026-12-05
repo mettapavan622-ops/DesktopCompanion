@@ -38,13 +38,15 @@ Install in Arduino IDE (**Sketch → Include Library → Manage Libraries**):
 
 > Set `#define ENABLE_OLED 0` in `SmartDeskBeacon/SmartDeskBeacon.ino` if you need to compile temporarily without an OLED screen.
 
-### Enabling Cloud Sync on the ESP32
-In `SmartDeskBeacon/SmartDeskBeacon.ino`, fill in your 2.4 GHz Wi-Fi credentials:
-```cpp
-const char *WIFI_SSID = "your-wifi-ssid";
-const char *WIFI_PASSWORD = "your-wifi-password";
-```
-When connected, the ESP32 syncs every tap, Pomodoro auto-completion, and 60s heartbeat to Supabase (`/rest/v1/rpc/sync_device_state`) and picks up remote mode or Pomodoro timer changes from the Vercel dashboard within ~8 seconds, while keeping `http://192.168.4.1` (`SmartDesk-Focus` / `focus1234`) active.
+### Enabling Sync Between ESP32 & Dashboard (Two Options)
+
+1. **Wi-Fi Cloud Sync (Wireless)**
+   - Connect to the ESP32 hotspot `SmartDesk-Focus` (`focus1234`), open `http://192.168.4.1`, and enter your **2.4 GHz Wi-Fi SSID & Password** in **Cloud Sync Wi-Fi** (saved in ESP32 NVS flash across reboots) — or set `DEFAULT_WIFI_SSID` / `DEFAULT_WIFI_PASSWORD` in `SmartDeskBeacon/SmartDeskBeacon.ino`.
+   - When connected, the ESP32 syncs every tap, Pomodoro auto-completion, and 30s heartbeat to Supabase (`/rest/v1/rpc/sync_device_state`) and polls remote dashboard commands every 6s.
+
+2. **USB Web Serial Bridge (Zero-Wi-Fi Fallback)**
+   - Plug the ESP32 into your laptop via USB (with Arduino IDE Serial Monitor closed).
+   - On the Vercel dashboard (Chrome or Edge), click **Connect USB ESP32** and select the ESP32 COM port to sync taps, Pomodoro timers, and mode switches in real time over USB.
 
 ## Web Dashboard (Local & Vercel)
 
