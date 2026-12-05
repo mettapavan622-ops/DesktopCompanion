@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   Clock,
@@ -16,6 +16,7 @@ import { DEVICE_ID, supabase } from './lib/supabase.js';
 import {
   buildSessionsCsv,
   formatDuration,
+  formatMmSs,
   formatRelativeTime,
   formatShortDuration,
   formatTimestamp,
@@ -30,12 +31,12 @@ const MODE_META = {
   Focus: {
     color: '#7dea9c',
     led: 'Green LED',
-    hint: 'Deep work active. Tap the sensor when you need a break.',
+    hint: 'Pomodoro focus active. Tap the sensor early or wait for the chime.',
   },
   Break: {
     color: '#f5cc69',
     led: 'Yellow LED',
-    hint: 'Recharge time. Tap the sensor to wrap up this cycle.',
+    hint: 'Recharge break active. Tap the sensor to wrap up this cycle.',
   },
 };
 
@@ -55,6 +56,9 @@ const DEFAULT_DEVICE = {
   focus_seconds: 0,
   break_seconds: 0,
   daily_goal_minutes: 120,
+  focus_target_seconds: 1500,
+  break_target_seconds: 300,
+  pending_mode: null,
   wifi_ssid: null,
   local_ip: null,
   last_seen_at: null,
@@ -70,8 +74,11 @@ export default function App() {
   const [errorMsg, setErrorMsg] = useState('');
   const [filterMode, setFilterMode] = useState('All');
   const [goalDraft, setGoalDraft] = useState(120);
+  const [focusMinDraft, setFocusMinDraft] = useState(25);
+  const [breakMinDraft, setBreakMinDraft] = useState(5);
   const [localUrl, setLocalUrl] = useState('http://192.168.4.1');
   const [localLive, setLocalLive] = useState(null);
+  const autoAdvancedAtRef = useRef('');
 
   const loadInitialData = useCallback(async () => {
     setErrorMsg('');
@@ -90,6 +97,8 @@ export default function App() {
     } else if (deviceRes.data) {
       setDevice(deviceRes.data);
       setGoalDraft(deviceRes.data.daily_goal_minutes ?? 120);
+      setFocusMinDraft(Math.max(1, Math.round((deviceRes.data.focus_target_seconds ?? 1500) / 60)));
+      setBreakMinDraft(Math.max(1, Math.round((deviceRes.data.break_target_seconds ?? 300) / 60)));
     }
 
     if (sessionsRes.error) {
@@ -123,6 +132,12 @@ export default function App() {
             setDevice(payload.new);
             if (typeof payload.new.daily_goal_minutes === 'number') {
               setGoalDraft(payload.new.daily_goal_minutes);
+            }
+            if (typeof payload.new.focus_target_seconds === 'number') {
+              setFocusMinDraft(Math.max(1, Math.round(payload.new.focus_target_seconds / 60)));
+            }
+            if (typeof payload.new.break_target_seconds === 'number') {
+              setBreakMinDraft(Math.max(1, Math.round(payload.new.break_target_seconds / 60)));
             }
           }
         }
@@ -173,6 +188,22 @@ export default function App() {
     return Math.max(0, Math.floor((nowMs - startedMs) / 1000));
   }, [device.mode, device.mode_started_at, nowMs]);
 
+  const activeTargetSeconds = useMemo(() => {
+    if (device.mode === 'Focus') return Number(device.focus_target_seconds || 1500);
+    if (device.mode === 'Break') return Number(device.break_target_seconds || 300);
+    return Number(device.focus_target_seconds || 1500);
+  }, [device.mode, device.focus_target_seconds, device.break_target_seconds]);
+
+  const pomodoroRemaining = useMemo(() => {
+    if (device.mode === 'Idle') return Number(device.focus_target_seconds || 1500);
+    return Math.max(0, activeTargetSeconds - elapsedSeconds);
+  }, [device.mode, device.focus_target_seconds, activeTargetSeconds, elapsedSeconds]);
+
+  const pomodoroPct = useMemo(() => {
+    if (device.mode === 'Idle' || activeTargetSeconds <= 0) return 0;
+    return Math.min(100, Math.round((elapsedSeconds / activeTargetSeconds) * 100));
+  }, [device.mode, elapsedSeconds, activeTargetSeconds]);
+
   const liveFocusSeconds =
     Number(device.focus_seconds || 0) + (device.mode === 'Focus' ? elapsedSeconds : 0);
   const liveBreakSeconds =
@@ -181,40 +212,81 @@ export default function App() {
   const goalSeconds = Math.max(600, (device.daily_goal_minutes || 120) * 60);
   const goalPct = Math.min(100, Math.round((liveFocusSeconds / goalSeconds) * 100));
 
-  const switchMode = async (targetMode) => {
-    if (busy || targetMode === device.mode) return;
-    setBusy(true);
-    setErrorMsg('');
+  const switchMode = useCallback(
+    async (targetMode, source = 'dashboard') => {
+      if (busy || targetMode === device.mode) return;
+      setBusy(true);
+      setErrorMsg('');
 
-    const completedMode = device.mode === 'Focus' || device.mode === 'Break' ? device.mode : null;
-    const completedDuration = completedMode ? elapsedSeconds : null;
+      const completedMode =
+        device.mode === 'Focus' || device.mode === 'Break' ? device.mode : null;
+      const completedDuration = completedMode
+        ? Math.min(elapsedSeconds, activeTargetSeconds > 0 ? elapsedSeconds : 86400)
+        : null;
 
-    const nextFocusCount =
-      Number(device.focus_count || 0) + (completedMode === 'Focus' ? 1 : 0);
-    const nextFocusSeconds =
-      Number(device.focus_seconds || 0) + (completedMode === 'Focus' ? completedDuration : 0);
-    const nextBreakSeconds =
-      Number(device.break_seconds || 0) + (completedMode === 'Break' ? completedDuration : 0);
+      const nextFocusCount =
+        Number(device.focus_count || 0) + (completedMode === 'Focus' ? 1 : 0);
+      const nextFocusSeconds =
+        Number(device.focus_seconds || 0) + (completedMode === 'Focus' ? completedDuration : 0);
+      const nextBreakSeconds =
+        Number(device.break_seconds || 0) + (completedMode === 'Break' ? completedDuration : 0);
 
-    const { data, error } = await supabase.rpc('sync_device_state', {
-      p_device_id: DEVICE_ID,
-      p_mode: targetMode,
-      p_uptime_seconds: Number(device.uptime_seconds || 0),
-      p_focus_count: nextFocusCount,
-      p_focus_seconds: nextFocusSeconds,
-      p_break_seconds: nextBreakSeconds,
-      p_completed_mode: completedMode,
-      p_completed_duration: completedDuration,
-      p_source: 'dashboard',
-    });
+      const { data, error } = await supabase.rpc('sync_device_state', {
+        p_device_id: DEVICE_ID,
+        p_mode: targetMode,
+        p_uptime_seconds: Number(device.uptime_seconds || 0),
+        p_focus_count: nextFocusCount,
+        p_focus_seconds: nextFocusSeconds,
+        p_break_seconds: nextBreakSeconds,
+        p_completed_mode: completedMode,
+        p_completed_duration: completedDuration,
+        p_source: source,
+        p_pending_mode: targetMode,
+        p_clear_pending: false,
+      });
+
+      if (error) {
+        setErrorMsg(`Failed to switch mode: ${error.message}`);
+      } else if (data) {
+        setDevice(data);
+        await loadInitialData();
+      }
+      setBusy(false);
+    },
+    [busy, device, elapsedSeconds, activeTargetSeconds, loadInitialData]
+  );
+
+  // Auto-complete Pomodoro if running standalone without an active ESP32 pushing the transition.
+  useEffect(() => {
+    if (loading || busy || device.mode === 'Idle') return;
+    if (elapsedSeconds < activeTargetSeconds + 2) return;
+    const cycleKey = `${device.mode}:${device.mode_started_at}`;
+    if (autoAdvancedAtRef.current === cycleKey) return;
+    autoAdvancedAtRef.current = cycleKey;
+    switchMode(NEXT_MODE[device.mode] || 'Idle', 'dashboard');
+  }, [loading, busy, device.mode, device.mode_started_at, elapsedSeconds, activeTargetSeconds, switchMode]);
+
+  const savePomodoroTargets = async () => {
+    const focusSec = Math.min(120, Math.max(1, Number(focusMinDraft) || 25)) * 60;
+    const breakSec = Math.min(60, Math.max(1, Number(breakMinDraft) || 5)) * 60;
+    setFocusMinDraft(Math.round(focusSec / 60));
+    setBreakMinDraft(Math.round(breakSec / 60));
+
+    const { data, error } = await supabase
+      .from('devices')
+      .update({
+        focus_target_seconds: focusSec,
+        break_target_seconds: breakSec,
+      })
+      .eq('id', DEVICE_ID)
+      .select()
+      .single();
 
     if (error) {
-      setErrorMsg(`Failed to switch mode: ${error.message}`);
+      setErrorMsg(`Failed to save Pomodoro durations: ${error.message}`);
     } else if (data) {
       setDevice(data);
-      await loadInitialData();
     }
-    setBusy(false);
   };
 
   const logSampleSession = async () => {
@@ -222,7 +294,7 @@ export default function App() {
     setBusy(true);
     setErrorMsg('');
 
-    const sampleFocusSec = 1500; // 25m focus sprint
+    const sampleFocusSec = Number(device.focus_target_seconds || 1500);
     const { data, error } = await supabase.rpc('sync_device_state', {
       p_device_id: DEVICE_ID,
       p_mode: device.mode,
@@ -281,6 +353,7 @@ export default function App() {
         focus_count: 0,
         focus_seconds: 0,
         break_seconds: 0,
+        pending_mode: 'Idle',
       })
       .eq('id', DEVICE_ID)
       .select()
@@ -364,7 +437,7 @@ export default function App() {
             <span>SmartDesk Companion</span>
           </h1>
           <p className="brand-sub">
-            A little signal. A more intentional day. Cloud-synced with Supabase &amp; ESP32.
+            Touch Beacon · Traffic Light · OLED Pomodoro · Cloud-Synced Dashboard
           </p>
         </div>
 
@@ -402,14 +475,40 @@ export default function App() {
             <span className="pill" style={{ padding: '4px 10px', fontSize: 12 }}>
               {meta.led}
             </span>
+            {device.pending_mode && (
+              <span className="pill warn" style={{ padding: '4px 10px', fontSize: 12 }}>
+                Syncing → {device.pending_mode}
+              </span>
+            )}
           </div>
 
-          <div className="hero-timer">{formatDuration(elapsedSeconds)}</div>
+          <div className="hero-timer">{formatMmSs(pomodoroRemaining)}</div>
+
+          <div className="pomo-meta">
+            <span>Elapsed: {formatDuration(elapsedSeconds)}</span>
+            <span>
+              Pomodoro Target:{' '}
+              {formatMmSs(
+                device.mode === 'Break'
+                  ? device.break_target_seconds || 300
+                  : device.focus_target_seconds || 1500
+              )}
+            </span>
+            <span>{pomodoroPct}% complete</span>
+          </div>
+
+          <div className="pomo-bar-track" aria-label="Pomodoro countdown progress">
+            <div
+              className="pomo-bar-fill"
+              style={{ width: `${pomodoroPct}%`, background: meta.color }}
+            />
+          </div>
+
           <p className="hero-hint">{meta.hint}</p>
         </div>
 
         <div className="controls-panel">
-          <span className="controls-label">Beacon Control &amp; Simulator</span>
+          <span className="controls-label">Beacon Control &amp; Pomodoro Config</span>
           <button
             type="button"
             className="btn btn-primary"
@@ -434,6 +533,40 @@ export default function App() {
             ))}
           </div>
 
+          <div className="pomo-settings-row">
+            <div className="mini-field">
+              <label htmlFor="focus-mins">Focus (min)</label>
+              <div className="mini-field-row">
+                <input
+                  id="focus-mins"
+                  type="number"
+                  min={1}
+                  max={120}
+                  value={focusMinDraft}
+                  onChange={(e) => setFocusMinDraft(e.target.value)}
+                  className="goal-input"
+                />
+              </div>
+            </div>
+            <div className="mini-field">
+              <label htmlFor="break-mins">Break (min)</label>
+              <div className="mini-field-row">
+                <input
+                  id="break-mins"
+                  type="number"
+                  min={1}
+                  max={60}
+                  value={breakMinDraft}
+                  onChange={(e) => setBreakMinDraft(e.target.value)}
+                  className="goal-input"
+                />
+                <button type="button" className="btn btn-ghost" onClick={savePomodoroTargets}>
+                  Apply
+                </button>
+              </div>
+            </div>
+          </div>
+
           <button
             type="button"
             className="btn"
@@ -441,7 +574,7 @@ export default function App() {
             onClick={logSampleSession}
           >
             <Sparkles size={15} />
-            Log 25m Demo Focus Session
+            Log Demo Focus Session
           </button>
         </div>
       </section>
@@ -498,9 +631,7 @@ export default function App() {
           </div>
 
           <div className="goal-row">
-            <span>
-              {formatShortDuration(liveFocusSeconds)} completed today
-            </span>
+            <span>{formatShortDuration(liveFocusSeconds)} completed today</span>
             <div className="goal-input-wrap">
               <label htmlFor="goal-mins">Goal (min):</label>
               <input
@@ -521,7 +652,7 @@ export default function App() {
           <div className="bars-chart" aria-label="Recent session durations">
             {recentChartBars.length === 0 ? (
               <p className="card-sub">
-                Complete a focus or break cycle (or click “Log 25m Demo Focus Session”) to visualize sessions here.
+                Complete a focus or break cycle (or click “Log Demo Focus Session”) to visualize sessions here.
               </p>
             ) : (
               recentChartBars.map((bar) => (
@@ -544,11 +675,28 @@ export default function App() {
 
         <div className="card">
           <div className="section-header">
-            <h2 className="section-title">ESP32 Telemetry</h2>
+            <h2 className="section-title">ESP32 &amp; OLED Live Mirror</h2>
             <span className="tag tag-source">{device.id}</span>
           </div>
 
-          <div className="telemetry-list">
+          <div className="oled-preview" aria-label="128x64 OLED display preview">
+            <div className="oled-top">
+              <span>{device.mode.toUpperCase()}</span>
+              <span>
+                #{device.focus_count ?? 0} · {device.wifi_ssid ? 'SYNC' : 'AP'}
+              </span>
+            </div>
+            <div className="oled-clock">{formatMmSs(pomodoroRemaining)}</div>
+            <div className="oled-bar">
+              <div style={{ width: `${pomodoroPct}%` }} />
+            </div>
+            <div className="oled-foot">
+              <span>{device.local_ip || '192.168.4.1'}</span>
+              <span>{device.mode === 'Idle' ? 'TAP TO START' : `ELAPSED ${formatMmSs(elapsedSeconds)}`}</span>
+            </div>
+          </div>
+
+          <div className="telemetry-list" style={{ marginTop: 12 }}>
             <div className="telemetry-item">
               <div className="telemetry-k">Device Uptime</div>
               <div className="telemetry-v">{formatDuration(device.uptime_seconds)}</div>
@@ -584,7 +732,7 @@ export default function App() {
             <p className="card-sub" style={{ marginTop: 10 }}>
               {localLive.error
                 ? localLive.error
-                : `Local ESP32 alive: ${localLive.mode} · uptime ${formatDuration(localLive.uptime)}`}
+                : `Local ESP32 alive: ${localLive.mode} · Pomodoro ${formatMmSs(localLive.pomodoroRemaining ?? 0)}`}
             </p>
           )}
         </div>
@@ -675,7 +823,7 @@ export default function App() {
 
       <footer className="footer">
         <span>
-          GPIO Wiring: Touch 27 · Red 25 · Yellow 26 · Green 14 · Buzzer 33 · Cycle: Idle → Focus → Break → Idle
+          GPIO: Touch 27 · Red 25 · Yellow 26 · Green 14 · Buzzer 33 · OLED I2C SDA 21 / SCL 22
         </span>
         <span>Supabase Project: tynphyctvfcguncraczo</span>
       </footer>

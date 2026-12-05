@@ -1,28 +1,52 @@
 # SmartDesk — Desktop Companion
 
-An ESP32 IoT focus beacon and real-time productivity dashboard backed by **Supabase** (Postgres + Realtime) and deployable on **Vercel**.
+An ESP32 IoT focus beacon with an **OLED Pomodoro timer**, traffic-light LEDs, buzzer feedback, built-in local dashboard (`192.168.4.1`), and **two-way Supabase cloud sync** for the **Vercel** web dashboard.
 
-## Architecture
+## System Flow
 
-1. **ESP32 Firmware (`SmartDeskBeacon/SmartDeskBeacon.ino`)**
-   - **Hardware pins (ESP32 Dev Module, core 2.0.17)**:
-     - Touch sensor: `GPIO 27` (`INPUT_PULLDOWN`, 50 ms debounce)
-     - Red LED (`Idle`): `GPIO 25`
-     - Green LED (`Focus`): `GPIO 14`
-     - Yellow LED (`Break`): `GPIO 26`
-     - Passive buzzer: `GPIO 33` (`tone` at `2200 Hz` for `250 ms`)
-   - **Offline Hotspot**: Always serves the local `PROGMEM` dashboard at `http://192.168.4.1` (`SmartDesk-Focus` / `focus1234`).
-   - **Cloud Sync**: When `WIFI_SSID` and `WIFI_PASSWORD` are configured in `SmartDeskBeacon.ino`, the ESP32 connects in `WIFI_AP_STA` mode and syncs mode transitions, completed sessions, and 60-second heartbeats to Supabase via `/rest/v1/rpc/sync_device_state`.
+```
+Touch sensor (GPIO 27)
+    │ Detect a tap (with hardware interrupt + 50 ms debounce)
+    ▼
+ESP32: decide the next status (Idle → Focus → Break → Idle)
+    ├── Traffic light LEDs: Red (25), Green (14), Yellow (26)
+    ├── Passive buzzer (GPIO 33): tap ack + Pomodoro completion chime
+    ├── OLED 128×64 (SDA 21, SCL 22): live MM:SS Pomodoro countdown & progress bar
+    ├── Session logger: records start, end, duration (local RAM + Supabase Postgres)
+    └── Wi-Fi AP + built-in web server (192.168.4.1) & Supabase HTTPS sync
+                  │
+                  ▼
+        Laptop / Vercel browser dashboard
+        Status • Pomodoro Timer • OLED Mirror • Session History • CSV Export
+```
 
-2. **Web Dashboard (`src/` + `vite.config.js` + `vercel.json`)**
-   - Built with React + Vite + `@supabase/supabase-js`.
-   - Subscribes to live **Supabase Realtime** updates on `public.devices` and `public.sessions`.
-   - Includes interactive mode controls (`Idle` / `Focus` / `Break`), daily focus goal tracking, recent session analytics chart, telemetry status, and CSV export.
+## Hardware Wiring (ESP32 Dev Module, core 2.0.17)
 
-3. **Upload Verification (`SmartDeskUploadTest/SmartDeskUploadTest.ino`)**
-   - Minimal serial check (`115200` baud) to verify USB flashing.
+| Component | GPIO Pin | Notes |
+| --- | --- | --- |
+| Capacitive Touch Sensor | `GPIO 27` | `INPUT_PULLDOWN`, active high |
+| Red LED (`Idle`) | `GPIO 25` | Active high |
+| Yellow LED (`Break`) | `GPIO 26` | Active high |
+| Green LED (`Focus`) | `GPIO 14` | Active high |
+| Passive Buzzer | `GPIO 33` | `tone()` at `2200 Hz` (tap) / `2600–3200 Hz` (chime) |
+| OLED Display (SSD1306 128×64) | `SDA 21`, `SCL 22` | I2C address `0x3C` |
 
-## Local Development
+### Required Arduino Libraries
+Install in Arduino IDE (**Sketch → Include Library → Manage Libraries**):
+- `Adafruit SSD1306`
+- `Adafruit GFX Library`
+
+> Set `#define ENABLE_OLED 0` in `SmartDeskBeacon/SmartDeskBeacon.ino` if you need to compile temporarily without an OLED screen.
+
+### Enabling Cloud Sync on the ESP32
+In `SmartDeskBeacon/SmartDeskBeacon.ino`, fill in your 2.4 GHz Wi-Fi credentials:
+```cpp
+const char *WIFI_SSID = "your-wifi-ssid";
+const char *WIFI_PASSWORD = "your-wifi-password";
+```
+When connected, the ESP32 syncs every tap, Pomodoro auto-completion, and 60s heartbeat to Supabase (`/rest/v1/rpc/sync_device_state`) and picks up remote mode or Pomodoro timer changes from the Vercel dashboard within ~8 seconds, while keeping `http://192.168.4.1` (`SmartDesk-Focus` / `focus1234`) active.
+
+## Web Dashboard (Local & Vercel)
 
 ```bash
 npm install
@@ -37,7 +61,4 @@ VITE_SUPABASE_PUBLISHABLE_KEY=sb_publishable_qdaeIYLgE9FSbqyg27wuwQ_g1o51_dO
 VITE_DEVICE_ID=smartdesk-01
 ```
 
-## Deploying to Vercel
-
-This repository is configured at the root with `package.json` (`npm run build` -> `dist`) and `vercel.json`.
-Pushing to `main` triggers Vercel's Vite build automatically.
+Pushing to `main` automatically builds (`npm run build` → `dist`) on Vercel via `vercel.json`.
