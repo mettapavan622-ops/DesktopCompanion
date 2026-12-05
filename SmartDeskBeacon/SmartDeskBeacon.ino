@@ -16,7 +16,6 @@
 #include <Adafruit_SSD1306.h>
 const int OLED_SDA = 21;
 const int OLED_SCL = 22;
-const uint8_t OLED_ADDR = 0x3C;
 Adafruit_SSD1306 display(128, 64, &Wire, -1);
 #endif
 
@@ -70,11 +69,6 @@ uint32_t lastDrawnSecond = 0xFFFFFFFF;
 Mode lastDrawnMode = IDLE;
 String serialLineBuf;
 
-volatile bool touchIsrTriggered = false;
-void IRAM_ATTR onTouchISR() {
-  touchIsrTriggered = true;
-}
-
 uint32_t uptimeSeconds() { return esp_timer_get_time() / 1000000ULL; }
 
 const char *modeName(Mode value) {
@@ -117,23 +111,24 @@ void emitSerialSync(const char *completedMode = nullptr, int32_t completedDurati
                     uint32_t completedStart = 0, uint32_t completedEnd = 0) {
   const uint32_t now = uptimeSeconds();
   const uint32_t elapsed = mode == IDLE ? 0 : now - startedAt;
+  // One atomic frame pairs the completed session with its resulting state.
   Serial.printf(
       "@SYNC:{\"mode\":\"%s\",\"uptime\":%lu,\"elapsed\":%lu,\"pomodoroRemaining\":%lu,"
       "\"focusCount\":%lu,\"focusSeconds\":%lu,\"breakSeconds\":%lu,"
-      "\"focusTarget\":%lu,\"breakTarget\":%lu,\"wifi\":%s,\"cloud\":%s}\n",
+      "\"focusTarget\":%lu,\"breakTarget\":%lu,\"wifi\":%s,\"cloud\":%s,\"oled\":%s",
       modeName(mode), (unsigned long)now, (unsigned long)elapsed,
       (unsigned long)pomodoroRemainingSeconds(), (unsigned long)focusCount,
       (unsigned long)focusSeconds, (unsigned long)breakSeconds,
       (unsigned long)focusTargetSeconds, (unsigned long)breakTargetSeconds,
       WiFi.status() == WL_CONNECTED ? "true" : "false",
-      lastSyncOk ? "true" : "false");
-
+      lastSyncOk ? "true" : "false", oledReady ? "true" : "false");
   if (completedMode != nullptr && completedDuration >= 0) {
     Serial.printf(
-        "@SESSION:{\"mode\":\"%s\",\"duration\":%ld,\"start\":%lu,\"end\":%lu}\n",
+        ",\"completed\":{\"mode\":\"%s\",\"duration\":%ld,\"start\":%lu,\"end\":%lu}",
         completedMode, (long)completedDuration,
         (unsigned long)completedStart, (unsigned long)completedEnd);
   }
+  Serial.println("}");
   lastSerialSyncAt = millis();
 }
 
@@ -186,7 +181,7 @@ void renderOled(bool force = false) {
   display.setTextSize(1);
   display.setCursor(0, 55);
   if (mode == IDLE) {
-    display.print("Tap->Focus  192.168.4.1");
+    display.print("Tap to start focus");
   } else if (mode == FOCUS) {
     display.print("Tap->Break  Pomodoro");
   } else {
@@ -228,11 +223,21 @@ String extractJsonString(const String &json, const char *key) {
   return json.substring(start, end);
 }
 
-void applyConfigFromJson(const String &json) {
-  long fSec = extractJsonInt(json, "focus_target_seconds", focusTargetSeconds);
-  long bSec = extractJsonInt(json, "break_target_seconds", breakTargetSeconds);
+void savePomodoroTargets(long fSec, long bSec) {
+  const uint32_t oldFocus = focusTargetSeconds, oldBreak = breakTargetSeconds;
   if (fSec >= 60 && fSec <= 7200) focusTargetSeconds = (uint32_t)fSec;
   if (bSec >= 30 && bSec <= 3600) breakTargetSeconds = (uint32_t)bSec;
+  if (oldFocus != focusTargetSeconds || oldBreak != breakTargetSeconds) {
+    prefs.begin("smartdesk", false);
+    prefs.putUInt("focusSec", focusTargetSeconds);
+    prefs.putUInt("breakSec", breakTargetSeconds);
+    prefs.end();
+  }
+}
+
+void applyConfigFromJson(const String &json) {
+  savePomodoroTargets(extractJsonInt(json, "focus_target_seconds", focusTargetSeconds),
+                      extractJsonInt(json, "break_target_seconds", breakTargetSeconds));
 }
 
 void connectStaWifi(bool waitBriefly) {
@@ -266,7 +271,7 @@ void saveWifiCreds(const String &ssid, const String &pass) {
   prefs.putString("ssid", staSsid);
   prefs.putString("pass", staPass);
   prefs.end();
-  connectStaWifi(true);
+  connectStaWifi(false);
 }
 
 void syncToSupabase(const char *completedMode, int32_t completedDuration,
@@ -319,7 +324,7 @@ void syncToSupabase(const char *completedMode, int32_t completedDuration,
   } else {
     lastSyncOk = false;
     Serial.printf("Supabase sync failed (%d): %s\n", httpCode,
-                  http.errorToString(httpCode).c_str());
+                  (httpCode > 0 ? http.getString() : http.errorToString(httpCode)).c_str());
   }
   http.end();
   lastHeartbeatAt = millis();
@@ -363,7 +368,7 @@ void setMode(Mode nextMode, bool autoCompleted, bool syncCloud, const char *sour
                 sourceLabel, modeName(mode), (unsigned long)now, (unsigned long)focusCount);
 
   if (syncCloud) {
-    syncToSupabase(completedMode, completedDuration, completedStart, completedEnd, true);
+    syncToSupabase(completedMode, completedDuration, completedStart, completedEnd, strcmp(sourceLabel, "remote") == 0);
   }
 }
 
@@ -438,8 +443,7 @@ void handleSerialInput() {
       if (comma > 0) {
         long fSec = args.substring(0, comma).toInt();
         long bSec = args.substring(comma + 1).toInt();
-        if (fSec >= 60 && fSec <= 7200) focusTargetSeconds = (uint32_t)fSec;
-        if (bSec >= 30 && bSec <= 3600) breakTargetSeconds = (uint32_t)bSec;
+        savePomodoroTargets(fSec, bSec);
         renderOled(true);
         emitSerialSync();
       }
@@ -460,15 +464,6 @@ void handleSerialInput() {
 void pollTouch() {
   const uint32_t now = millis();
   if (now < 1500) {
-    touchIsrTriggered = false;
-    return;
-  }
-
-  if (touchIsrTriggered && armed && uint32_t(now - lastTapAt) >= 250) {
-    touchIsrTriggered = false;
-    armed = false;
-    lastTapAt = now;
-    advanceMode(false);
     return;
   }
 
@@ -477,13 +472,11 @@ void pollTouch() {
   if (uint32_t(now - rawChangedAt) < 50) return;
   if (!rawTouch) {
     armed = true;
-    touchIsrTriggered = false;
   }
   if (stableTouch != rawTouch) {
     stableTouch = rawTouch;
     if (stableTouch && armed && uint32_t(now - lastTapAt) >= 250) {
       armed = false;
-      touchIsrTriggered = false;
       lastTapAt = now;
       advanceMode(false);
     }
@@ -570,8 +563,7 @@ void sendCsv() {
 void setup() {
   Serial.begin(115200);
   pinMode(TOUCH_PIN, INPUT_PULLDOWN);
-  attachInterrupt(digitalPinToInterrupt(TOUCH_PIN), onTouchISR,
-                  TOUCH_ACTIVE_HIGH ? RISING : FALLING);
+
   pinMode(RED_PIN, OUTPUT); pinMode(YELLOW_PIN, OUTPUT); pinMode(GREEN_PIN, OUTPUT);
   digitalWrite(BUZZER_PIN, BUZZER_ACTIVE_HIGH ? LOW : HIGH);
   pinMode(BUZZER_PIN, OUTPUT);
@@ -579,17 +571,27 @@ void setup() {
 
 #if ENABLE_OLED
   Wire.begin(OLED_SDA, OLED_SCL);
-  if (display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR)) {
+  Wire.setTimeOut(50);
+  // begin() allocates a framebuffer; an I2C ACK is needed to detect hardware.
+  uint8_t foundAddress = 0;
+  for (uint8_t address = 0x3C; address <= 0x3D; address++) {
+    Wire.beginTransmission(address);
+    if (Wire.endTransmission() == 0) { foundAddress = address; break; }
+  }
+  if (foundAddress && display.begin(SSD1306_SWITCHCAPVCC, foundAddress)) {
     oledReady = true;
-    Serial.println("OLED SSD1306 initialized on I2C 0x3C (SDA 21, SCL 22).");
+    display.setTextWrap(false);
+    Serial.printf("OLED SSD1306 detected at 0x%02X (SDA 21, SCL 22).\n", foundAddress);
   } else {
-    Serial.println("OLED not detected at 0x3C; continuing without OLED.");
+    Serial.println("OLED missing: check 3V3/GND, SDA21/SCL22 and SSD1306 model. Continuing without OLED.");
   }
 #endif
 
   prefs.begin("smartdesk", true);
   staSsid = prefs.getString("ssid", DEFAULT_WIFI_SSID);
   staPass = prefs.getString("pass", DEFAULT_WIFI_PASSWORD);
+  focusTargetSeconds = constrain(prefs.getUInt("focusSec", 1500), 60U, 7200U);
+  breakTargetSeconds = constrain(prefs.getUInt("breakSec", 300), 30U, 3600U);
   prefs.end();
 
   if (staSsid.length() == 0 && strlen(DEFAULT_WIFI_SSID) > 0) {

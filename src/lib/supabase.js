@@ -10,6 +10,12 @@ export const SUPABASE_PUBLISHABLE_KEY =
 export const DEVICE_ID = import.meta.env.VITE_DEVICE_ID || 'smartdesk-01';
 
 export const supabase = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
+  global: {
+    fetch: (url, options = {}) => fetch(url, {
+      ...options,
+      signal: options.signal || AbortSignal.timeout(10000),
+    }),
+  },
   realtime: {
     params: {
       eventsPerSecond: 10,

@@ -14,6 +14,7 @@ import {
   Wifi,
 } from 'lucide-react';
 import { DEVICE_ID, supabase } from './lib/supabase.js';
+import { snapshotFromFrame, modeRequest } from './lib/deviceSync.js';
 import {
   buildSessionsCsv,
   formatDuration,
@@ -66,7 +67,8 @@ const DEFAULT_DEVICE = {
 };
 
 export default function App() {
-  const [device, setDevice] = useState(DEFAULT_DEVICE);
+  const [cloudDevice, setDevice] = useState(DEFAULT_DEVICE);
+  const [usbLive, setUsbLive] = useState(null);
   const [sessions, setSessions] = useState([]);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [realtimeStatus, setRealtimeStatus] = useState('CONNECTING');
@@ -82,12 +84,13 @@ export default function App() {
   const [usbConnected, setUsbConnected] = useState(false);
   const [usbStatus, setUsbStatus] = useState('');
 
-  const autoAdvancedAtRef = useRef('');
+  const device = usbConnected && usbLive ? { ...cloudDevice, ...usbLive } : cloudDevice;
   const serialPortRef = useRef(null);
   const serialWriterRef = useRef(null);
   const serialReaderRef = useRef(null);
   const pendingSerialSessionRef = useRef(null);
   const lastUsbSyncWriteRef = useRef(0);
+  const cloudWritesRef = useRef(Promise.resolve());
 
   const loadInitialData = useCallback(async () => {
     setErrorMsg('');
@@ -149,16 +152,20 @@ export default function App() {
         return;
       }
 
-      const completed = pendingSerialSessionRef.current;
-      const modeChanged = payload.mode && payload.mode !== device.mode;
-      const now = Date.now();
-      if (!completed && !modeChanged && now - lastUsbSyncWriteRef.current < 10000) {
-        return;
-      }
-
-      lastUsbSyncWriteRef.current = now;
+      const receivedAt = Date.now();
+      try { setUsbLive(snapshotFromFrame(payload, receivedAt)); }
+      catch { setUsbStatus('Invalid device frame. Re-upload the current firmware.'); return; }
+      setUsbStatus(payload.oled ? 'USB live · OLED detected' : 'USB live · OLED not detected; check I²C wiring');
+      // The ESP32 owns cloud writes when station Wi-Fi is connected.
+      if (payload.wifi) { pendingSerialSessionRef.current = null; return; }
+      const completed = payload.completed || pendingSerialSessionRef.current;
       pendingSerialSessionRef.current = null;
+      const modeChanged = payload.mode && payload.mode !== device.mode;
+      if (!completed && !modeChanged && receivedAt - lastUsbSyncWriteRef.current < 10000) return;
+      lastUsbSyncWriteRef.current = receivedAt;
 
+      // Keep reading serial immediately, but serialize database writes in frame order.
+      cloudWritesRef.current = cloudWritesRef.current.catch(() => {}).then(async () => {
       const { data, error } = await supabase.rpc('sync_device_state', {
         p_device_id: DEVICE_ID,
         p_mode: payload.mode || 'Idle',
@@ -176,13 +183,16 @@ export default function App() {
         p_completed_uptime_end:
           typeof completed?.end === 'number' ? completed.end : null,
         p_source: 'usb-bridge',
-        p_clear_pending: true,
+        p_clear_pending: false,
       });
 
-      if (!error && data) {
-        setDevice(data);
+      if (error) {
+        setErrorMsg('USB is live, but cloud sync failed: ' + error.message);
+      } else {
+        if (data) setDevice(data);
         if (completed) loadInitialData();
       }
+      }).catch(error => setErrorMsg('Cloud sync failed: ' + error.message));
     },
     [device.mode, loadInitialData]
   );
@@ -196,8 +206,6 @@ export default function App() {
     try {
       if (serialReaderRef.current) {
         await serialReaderRef.current.cancel();
-        serialReaderRef.current.releaseLock();
-        serialReaderRef.current = null;
       }
       if (serialWriterRef.current) {
         serialWriterRef.current.releaseLock();
@@ -211,6 +219,7 @@ export default function App() {
       // Ignore close errors
     }
     setUsbConnected(false);
+    setUsbLive(null);
     setUsbStatus('USB Serial disconnected.');
   }, []);
 
@@ -253,7 +262,17 @@ export default function App() {
         } catch {
           // Port disconnected or closed
         } finally {
+          reader.releaseLock();
+          if (serialReaderRef.current === reader) serialReaderRef.current = null;
+          if (serialPortRef.current === port) {
+            if (serialWriterRef.current) serialWriterRef.current.releaseLock();
+            serialWriterRef.current = null;
+            try { await port.close(); } catch { /* already disconnected */ }
+            serialPortRef.current = null;
+          }
+          setUsbLive(null);
           setUsbConnected(false);
+          setUsbStatus('USB disconnected. Reconnect the beacon.');
         }
       })();
     } catch (err) {
@@ -274,6 +293,10 @@ export default function App() {
       setNowMs(Date.now());
     }, 1000);
 
+    const poll = setInterval(async () => {
+      const { data, error } = await supabase.from('devices').select('*').eq('id', DEVICE_ID).maybeSingle();
+      if (!error && data) setDevice(data);
+    }, 6000);
     const channel = supabase
       .channel(`smartdesk-${DEVICE_ID}`)
       .on(
@@ -334,6 +357,7 @@ export default function App() {
 
     return () => {
       clearInterval(timer);
+      clearInterval(poll);
       supabase.removeChannel(channel);
       disconnectUsbSerial();
     };
@@ -370,60 +394,24 @@ export default function App() {
   const goalSeconds = Math.max(600, (device.daily_goal_minutes || 120) * 60);
   const goalPct = Math.min(100, Math.round((liveFocusSeconds / goalSeconds) * 100));
 
-  const switchMode = useCallback(
-    async (targetMode, source = 'dashboard') => {
-      if (busy || targetMode === device.mode) return;
-      setBusy(true);
-      setErrorMsg('');
-
-      const sentOverUsb = await writeSerialCommand(`@MODE:${targetMode}`);
-
-      const completedMode =
-        device.mode === 'Focus' || device.mode === 'Break' ? device.mode : null;
-      const completedDuration = completedMode
-        ? Math.min(elapsedSeconds, 86400)
-        : null;
-
-      const nextFocusCount =
-        Number(device.focus_count || 0) + (completedMode === 'Focus' ? 1 : 0);
-      const nextFocusSeconds =
-        Number(device.focus_seconds || 0) + (completedMode === 'Focus' ? completedDuration : 0);
-      const nextBreakSeconds =
-        Number(device.break_seconds || 0) + (completedMode === 'Break' ? completedDuration : 0);
-
-      const { data, error } = await supabase.rpc('sync_device_state', {
-        p_device_id: DEVICE_ID,
-        p_mode: targetMode,
-        p_uptime_seconds: Number(device.uptime_seconds || 0),
-        p_focus_count: nextFocusCount,
-        p_focus_seconds: nextFocusSeconds,
-        p_break_seconds: nextBreakSeconds,
-        p_completed_mode: completedMode,
-        p_completed_duration: completedDuration,
-        p_source: source,
-        p_pending_mode: sentOverUsb ? null : targetMode,
-        p_clear_pending: sentOverUsb,
-      });
-
-      if (error) {
-        setErrorMsg(`Failed to switch mode: ${error.message}`);
-      } else if (data) {
+  const switchMode = useCallback(async (targetMode) => {
+    if (busy || targetMode === device.mode) return;
+    setBusy(true); setErrorMsg('');
+    try {
+      if (serialWriterRef.current) {
+        if (!await writeSerialCommand('@MODE:' + targetMode)) throw new Error('USB command failed. Reconnect the ESP32.');
+        setUsbStatus('Command sent; waiting for ESP32 confirmation…');
+      } else {
+        const { data, error } = await supabase.from('devices')
+          .update(modeRequest(targetMode)).eq('id', DEVICE_ID).select().single();
+        if (error) throw error;
         setDevice(data);
-        await loadInitialData();
       }
-      setBusy(false);
-    },
-    [busy, device, elapsedSeconds, loadInitialData, writeSerialCommand]
-  );
+    } catch (error) { setErrorMsg(error.message); }
+    finally { setBusy(false); }
+  }, [busy, device.mode, writeSerialCommand]);
 
-  useEffect(() => {
-    if (loading || busy || device.mode === 'Idle') return;
-    if (elapsedSeconds < activeTargetSeconds + 2) return;
-    const cycleKey = `${device.mode}:${device.mode_started_at}`;
-    if (autoAdvancedAtRef.current === cycleKey) return;
-    autoAdvancedAtRef.current = cycleKey;
-    switchMode(NEXT_MODE[device.mode] || 'Idle', 'dashboard');
-  }, [loading, busy, device.mode, device.mode_started_at, elapsedSeconds, activeTargetSeconds, switchMode]);
+  // Only the ESP32 advances Pomodoro timers and records sessions.
 
   const savePomodoroTargets = async () => {
     const focusSec = Math.min(120, Math.max(1, Number(focusMinDraft) || 25)) * 60;
@@ -450,33 +438,6 @@ export default function App() {
     }
   };
 
-  const logSampleSession = async () => {
-    if (busy) return;
-    setBusy(true);
-    setErrorMsg('');
-
-    const sampleFocusSec = Number(device.focus_target_seconds || 1500);
-    const { data, error } = await supabase.rpc('sync_device_state', {
-      p_device_id: DEVICE_ID,
-      p_mode: device.mode,
-      p_uptime_seconds: Number(device.uptime_seconds || 0) + sampleFocusSec,
-      p_focus_count: Number(device.focus_count || 0) + 1,
-      p_focus_seconds: Number(device.focus_seconds || 0) + sampleFocusSec,
-      p_break_seconds: Number(device.break_seconds || 0),
-      p_completed_mode: 'Focus',
-      p_completed_duration: sampleFocusSec,
-      p_source: 'simulator',
-    });
-
-    if (error) {
-      setErrorMsg(`Failed to log demo session: ${error.message}`);
-    } else if (data) {
-      setDevice(data);
-      await loadInitialData();
-    }
-    setBusy(false);
-  };
-
   const saveDailyGoal = async () => {
     const clamped = Math.min(720, Math.max(10, Number(goalDraft) || 120));
     setGoalDraft(clamped);
@@ -499,35 +460,9 @@ export default function App() {
     setBusy(true);
     setErrorMsg('');
 
-    await writeSerialCommand('@MODE:Idle');
-
-    const delRes = await supabase.from('sessions').delete().eq('device_id', DEVICE_ID);
-    if (delRes.error) {
-      setErrorMsg(`Failed to clear sessions: ${delRes.error.message}`);
-      setBusy(false);
-      return;
-    }
-
-    const updRes = await supabase
-      .from('devices')
-      .update({
-        mode: 'Idle',
-        mode_started_at: new Date().toISOString(),
-        focus_count: 0,
-        focus_seconds: 0,
-        break_seconds: 0,
-        pending_mode: 'Idle',
-      })
-      .eq('id', DEVICE_ID)
-      .select()
-      .single();
-
-    if (updRes.error) {
-      setErrorMsg(`Failed to reset counters: ${updRes.error.message}`);
-    } else if (updRes.data) {
-      setDevice(updRes.data);
-      setSessions([]);
-    }
+    const { error } = await supabase.from('sessions').delete().eq('device_id', DEVICE_ID);
+    if (error) setErrorMsg('Failed to clear history: ' + error.message);
+    else setSessions([]);
     setBusy(false);
   };
 
@@ -548,6 +483,7 @@ export default function App() {
     setErrorMsg('');
     try {
       const clean = localUrl.replace(/\/+$/, '');
+      if (location.protocol === 'https:' && clean.startsWith('http:')) throw new Error('Open the local URL in a separate tab while connected to the ESP32 Wi-Fi. For this hosted dashboard, use Connect USB ESP32 or configure the beacon internet Wi-Fi.');
       const controller = new AbortController();
       const t = setTimeout(() => controller.abort(), 3000);
       const res = await fetch(`${clean}/api/status`, {
@@ -735,16 +671,6 @@ export default function App() {
               </div>
             </div>
           </div>
-
-          <button
-            type="button"
-            className="btn"
-            disabled={busy}
-            onClick={logSampleSession}
-          >
-            <Sparkles size={15} />
-            Log Demo Focus Session
-          </button>
         </div>
       </section>
 

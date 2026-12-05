@@ -6,7 +6,7 @@ An ESP32 IoT focus beacon with an **OLED Pomodoro timer**, traffic-light LEDs, b
 
 ```
 Touch sensor (GPIO 27)
-    │ Detect a tap (with hardware interrupt + 50 ms debounce)
+    │ Detect a tap (50 ms debounce; release required between taps)
     ▼
 ESP32: decide the next status (Idle → Focus → Break → Idle)
     ├── Traffic light LEDs: Red (25), Green (14), Yellow (26)
@@ -35,6 +35,7 @@ ESP32: decide the next status (Idle → Focus → Break → Idle)
 Install in Arduino IDE (**Sketch → Include Library → Manage Libraries**):
 - `Adafruit SSD1306`
 - `Adafruit GFX Library`
+- `Adafruit BusIO` (dependency)
 
 > Set `#define ENABLE_OLED 0` in `SmartDeskBeacon/SmartDeskBeacon.ino` if you need to compile temporarily without an OLED screen.
 
@@ -64,3 +65,37 @@ VITE_DEVICE_ID=smartdesk-01
 ```
 
 Pushing to `main` automatically builds (`npm run build` → `dist`) on Vercel via `vercel.json`.
+
+## Sync fixes and verification
+
+The ESP32 is the source of truth for mode, completed sessions, and Pomodoro expiry.
+Dashboard buttons request a mode; they do not fabricate a completed session or advance
+the timer independently. USB frames now include the completed session in the same
+`@SYNC:` JSON message as the resulting state. USB displays update directly from device
+elapsed time; reconnecting does not restart a running countdown.
+
+Use one cloud writer: when the ESP32 has station Wi-Fi, it sends cloud updates itself.
+When it has no station Wi-Fi, a connected USB dashboard bridges updates to Supabase.
+Keep only one USB bridge open. Internet connectivity is still required for cloud
+history. Failed cloud writes are reported; this version has no durable offline replay.
+Clearing cloud history does not reset the hardware's since-boot counters.
+
+The hosted HTTPS dashboard cannot reliably fetch the local HTTP address directly.
+Use its USB connection button in desktop Chrome/Edge, or configure internet Wi-Fi
+through the local dashboard. Keep Arduino Serial Monitor closed when connecting USB.
+
+The OLED is SSD1306 128×64 on SDA21/SCL22, powered according to its module rating.
+The firmware probes both 0x3C and 0x3D, shows mode, countdown, progress and connection
+state, and continues if the display is missing. Duration settings survive reboot.
+
+After uploading the current firmware and redeploying the web app:
+
+1. Connect USB from the hosted dashboard and confirm `USB live · OLED detected`.
+2. Set focus/break to 1 minute each for testing.
+3. Start focus: OLED and dashboard should count down together.
+4. Let focus finish: verify exactly one focus session and one transition to break.
+5. Disconnect/reconnect USB during a session; the timer should resume the device time.
+6. For wireless use, save 2.4 GHz internet Wi-Fi on the local dashboard and check
+   Serial Monitor for `Supabase sync OK`; the cloud record must have a last-seen time.
+
+Run `node --test tests/deviceSync.test.js` and `npm run build` for web checks.
